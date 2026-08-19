@@ -3,11 +3,13 @@ name: runpod
 description: "Deploy and manage GPU/CPU pods, network volumes, and templates on RunPod. Use when the user asks to launch a GPU server, manage cloud compute, run ML training or inference on remote GPUs, or interact with the RunPod platform in any way. Triggers: runpod, gpu cloud, launch pod, spin up server, deploy gpu, remote training, cloud gpu, inference server."
 ---
 
-# RunPod — Pod & Infrastructure Management
+# RunPod — Pod & Infrastructure Management (REST API v2)
+
+> **v2 is the only supported API.** REST v1 (`rest.runpod.io/v1`) is deprecated and retires **December 1, 2026**. All calls below target `https://api.runpod.io/v2`. OpenAPI schema: `https://api.runpod.io/v2/openapi.json`.
 
 ## Auth
 
-Set `RUNPOD_API_KEY` environment variable, or prompt user for their API key.
+Set `RUNPOD_API_KEY` environment variable, or prompt user for their API key. Auth is unchanged from v1 — no key migration needed.
 
 ```
 Authorization: Bearer <RUNPOD_API_KEY>
@@ -15,37 +17,66 @@ Authorization: Bearer <RUNPOD_API_KEY>
 
 ## API Surface
 
-Two APIs exist. **Use REST for everything unless noted otherwise.**
-
 | API | Base URL | Use For |
 |-----|----------|---------|
-| **REST** (primary) | `https://rest.runpod.io/v1` | All CRUD operations on pods, volumes, templates |
-| **GraphQL** | `https://api.runpod.io/graphql` | GPU availability queries, runtime metrics, spot instance deployment |
+| **REST v2** (primary) | `https://api.runpod.io/v2` | All CRUD on pods, serverless, volumes, templates, catalog, billing |
+| **GraphQL** | `https://api.runpod.io/graphql` | Spot instance deployment (`podRentInterruptable`), GPU utilization metrics |
 
-> **CAUTION:** `api.runpod.io` is GraphQL only. REST calls to `api.runpod.io` will fail silently. Always use `rest.runpod.io` for REST.
+> GPU availability is now a **REST catalog endpoint** (`GET /v2/catalog/gpus`) — do not use GraphQL for availability.
+
+### v1 → v2 Endpoint Map
+
+| Resource | v1 path | v2 path |
+|----------|---------|---------|
+| Pods | `/pods` | `/v2/pods` |
+| Serverless | `/endpoints` | `/v2/serverless` |
+| Templates | `/templates` | `/v2/templates` |
+| Network volumes | `/networkvolumes` | `/v2/network-volumes` |
+| Registries | `/containerregistryauth` | `/v2/registries` |
+| Instant Clusters | — | `/v2/clusters` |
+| Pod billing | `/billing/pods` | `/v2/billing/pods` |
+| Serverless billing | `/billing/endpoints` | `/v2/billing/serverless` |
+| Volume billing | `/billing/networkvolumes` | `/v2/billing/network-volumes` |
+
+> **Billing path trap:** v2's `/v2/billing/endpoints` is a *different, new* resource (Public Endpoint billing). Serverless billing lives at `/v2/billing/serverless`.
+
+v2 generalizes path params: `{podId}`, `{endpointId}`, `{networkVolumeId}`, `{templateId}` all become `{id}`.
 
 ---
 
 ## 1. Check GPU Availability
 
-Use GraphQL — REST has no availability filter.
+Now a **REST catalog endpoint** (no GraphQL needed):
 
-```graphql
-POST https://api.runpod.io/graphql
+```
+GET https://api.runpod.io/v2/catalog/gpus?include=AVAILABILITY&product=POD&cloud=SECURE
+```
 
-query {
-  gpuTypes {
-    id
-    displayName
-    memoryInGb
-    communityPrice
-    securePrice
-    stockStatus        # LOW, MEDIUM, HIGH, or null (unavailable)
-    communityCloud
-    secureCloud
-  }
+```json
+{
+  "gpus": [
+    {
+      "id": "NVIDIA GeForce RTX 4090",
+      "name": "RTX 4090",
+      "pool": "ADA_24",
+      "manufacturer": "NVIDIA",
+      "memory": 24,
+      "secure": true,
+      "community": true,
+      "price": { "secure": 0.44, "community": 0.31, "serverless": 1.1 },
+      "maxCount": { "secure": 8, "community": 4 },
+      "availability": "HIGH",
+      "dataCenters": [{ "id": "US-KS-2", "name": "US Kansas 2", "availability": "HIGH" }]
+    }
+  ]
 }
 ```
+
+Availability is **product-scoped**: `product=POD|CLUSTER|SERVERLESS` is required with `include=AVAILABILITY`. Other filters: `cloud=SECURE|COMMUNITY` (default SECURE), `count` (GPU count, default 1), `countryCodes=US,DE`, `cudaVersions=12.8`, `minCudaVersion=12`.
+
+Per-datacenter stock: `GET /v2/catalog/datacenters?include=GPU_AVAILABILITY` returns `gpuAvailability` per datacenter — use it to pair GPU + datacenter before creating a pod.
+
+Other catalog resources: `GET /v2/catalog/gpus/{id}`, `/cpus` and `/cpus/{id}`, `/datacenters` and `/datacenters/{id}`.
 
 ### Common GPU IDs
 
@@ -61,7 +92,7 @@ query {
 | H100 SXM | 80 GB | `NVIDIA H100 80GB HBM3` | Fastest training |
 | H100 NVL | 94 GB | `NVIDIA H100 NVL` | Max VRAM H100 |
 
-> GPU availability is **seconds-level volatile** for premium cards (H100, A100, L40S). Always wrap deploys in retry logic with a fallback GPU list.
+> GPU availability is **seconds-level volatile** for premium cards (H100, A100, L40S). Always wrap deploys in retry logic with a fallback GPU list. Use the catalog before each deploy rather than caching.
 
 ### Suggested Fallback Chains
 
@@ -79,7 +110,7 @@ query {
 ### REST (preferred)
 
 ```
-POST https://rest.runpod.io/v1/pods
+POST https://api.runpod.io/v2/pods
 Content-Type: application/json
 Authorization: Bearer <API_KEY>
 ```
@@ -87,55 +118,49 @@ Authorization: Bearer <API_KEY>
 ```json
 {
   "name": "my-pod",
-  "imageName": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-  "gpuTypeIds": ["NVIDIA L40S"],
-  "gpuCount": 1,
-  "cloudType": "ALL",
-  "containerDiskInGb": 50,
-  "volumeInGb": 100,
-  "volumeMountPath": "/workspace",
+  "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+  "gpu": { "id": "NVIDIA L40S", "count": 1 },
+  "cloud": "SECURE",
+  "disk": 50,
   "ports": ["8888/http", "22/tcp"],
   "env": {
     "JUPYTER_PASSWORD": "mypassword",
     "HF_TOKEN": "hf_..."
+  },
+  "mounts": {
+    "persistent": { "size": 100, "path": "/workspace" }
   }
 }
 ```
 
-**Returns 201** with full pod object including `id`.
+**Returns 201** with full pod object including `id`. Exactly one of `gpu` or `cpu` must be set. `image` is required unless `templateId` is set (template supplies the image).
 
-### Full Field Reference (REST POST /pods)
+### Field Reference (POST /v2/pods)
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `name` | string | `"my pod"` | Max 191 chars |
-| `imageName` | string | **required** | Container image tag |
-| `gpuTypeIds` | string[] | — | **Array.** GPU pods only |
-| `gpuCount` | int | 1 | Multi-GPU: 2, 4, 8 |
-| `gpuTypePriority` | string | `"availability"` | `availability` or `custom` (use ordering in array) |
-| `computeType` | string | `"GPU"` | `GPU` or `CPU` |
-| `cpuFlavorIds` | string[] | — | CPU pods only: `cpu3c`, `cpu3g`, `cpu3m`, `cpu5c`, `cpu5g`, `cpu5m` |
-| `cloudType` | string | `"SECURE"` | `SECURE`, `COMMUNITY`, or omit for secure only |
-| `containerDiskInGb` | int | 50 | **Ephemeral — wiped on every restart** |
-| `volumeInGb` | int | 20 | Persists across restarts, mounted at `volumeMountPath` |
-| `volumeMountPath` | string | `"/workspace"` | Where volume mounts |
-| `networkVolumeId` | string | — | Attach a network volume (replaces local volume) |
+| `name` | string | **required** | Min 1 char, max 191 |
+| `image` | string | **required*** | Container image tag. *Optional only when `templateId` set* |
+| `gpu.id` | string | **required** | GPU ID, e.g. `NVIDIA L40S` |
+| `gpu.count` | int | 1 | Multi-GPU: 2, 4, 8 |
+| `gpu.allowedCudaVersions` | string[] | any | Exact `major.minor` list, e.g. `["12.4","12.3"]` |
+| `gpu.minCudaVersion` | string | — | Lowest acceptable CUDA floor, e.g. `"12.1"` (mutually exclusive with non-empty `allowedCudaVersions`) |
+| `cpu.id` | string | — | CPU pods only: `cpu3c`, `cpu3g`, `cpu3m`, `cpu5c`, `cpu5g`, `cpu5m` |
+| `cpu.vcpuCount` | int | — | CPU pods only. Power of two, valid for the flavor. Memory is derived from the flavor — no `memory` field on create |
+| `disk` | int | — | **Ephemeral** container disk in GB — wiped on every restart |
+| `cloud` | string | `"SECURE"` | `SECURE` or `COMMUNITY` |
 | `ports` | string[] | `["8888/http","22/tcp"]` | Format: `port/protocol` |
 | `env` | object | `{}` | `{"KEY": "value"}` format |
-| `dockerEntrypoint` | string[] | `[]` | Override image ENTRYPOINT |
-| `dockerStartCmd` | string[] | `[]` | Override image CMD |
-| `templateId` | string | — | UUID from template list |
-| `interruptible` | bool | false | Spot pricing (can be preempted at any time) |
-| `locked` | bool | false | Prevents accidental stop/reset |
-| `dataCenterIds` | string[] | all | e.g. `["US-TX-3","US-KS-2","EU-RO-1"]` |
-| `dataCenterPriority` | string | `"availability"` | `availability` or `custom` |
-| `countryCodes` | string[] | — | Filter by country |
-| `allowedCudaVersions` | string[] | — | e.g. `["12.4","12.3"]` |
-| `minRAMPerGPU` | int | 8 | GPU pods only |
-| `minVCPUPerGPU` | int | 2 | GPU pods only |
-| `vcpuCount` | int | 2 | CPU pods only |
-| `supportPublicIp` | bool | — | Community Cloud only |
-| `globalNetworking` | bool | false | Low-latency private networking (limited availability) |
+| `mounts.persistent` | object | — | `{size, path}` — local volume at `path` (e.g. `/workspace`). GPU pods only |
+| `mounts.network` | array | — | `[{volumeId, path}]` — attach a network volume (max 1 today). Replaces persistent mount |
+| `registry` | string\|null | null | Container registry credential ID for private images |
+| `templateId` | string | — | Template ID; resolved at create, no link retained |
+| `dataCenterIds` | string[] | all | e.g. `["US-TX-3","US-KS-2","EU-RO-1"]`; empty/omitted = scheduler picks |
+| `globalNetworking` | bool | false | Private IP reachable across datacenters; NVIDIA GPU + eligible DC required |
+| `startJupyter` | bool | false | Create-time only: injects generated `JUPYTER_PASSWORD`, starts JupyterLab (official images). Expose `8888/http` |
+| `startSsh` | bool | false | Create-time only: injects `PUBLIC_KEY` env with your registered keys. Requires keys via `PUT /v2/account/ssh-keys` |
+
+> **v1 → v2 renames:** `imageName`→`image`, `gpuTypeIds`/`gpuCount`→`gpu{id,count}`, `containerDiskInGb`→`disk`, `cloudType`→`cloud`, `volumeInGb`+`volumeMountPath`→`mounts.persistent{size,path}`, `networkVolumeId`→`mounts.network[{volumeId,path}]`. v1 fields `interruptible`, `computeType`, `gpuTypePriority`, `dataCenterPriority`, `countryCodes`, `minRAMPerGPU`, `minVCPUPerGPU`, `vcpuCount` are gone from REST.
 
 ### GraphQL (use for spot instances)
 
@@ -165,7 +190,7 @@ mutation {
 }
 ```
 
-> **CRITICAL DIFFERENCE:** GraphQL `env` is `[{key, value}]` array. REST `env` is `{"key": "value"}` object. GraphQL `gpuTypeId` is singular string. REST `gpuTypeIds` is plural array. GraphQL `ports` is a single comma-separated string. REST `ports` is an array.
+> **CRITICAL DIFFERENCE:** GraphQL `env` is `[{key, value}]` array. REST `env` is `{"key": "value"}` object. GraphQL `gpuTypeId` is singular string. REST `gpu` is `{id, count}`. GraphQL `ports` is a single comma-separated string. REST `ports` is an array.
 
 > **SPOT WARNING:** Interruptible pods can be terminated at any time with zero notice. Always checkpoint work to network volumes or external storage.
 
@@ -176,20 +201,22 @@ mutation {
 ### REST
 
 ```
-GET https://rest.runpod.io/v1/pods
+GET https://api.runpod.io/v2/pods
 ```
 
-Returns array of pod objects with fields: `id`, `name`, `desiredStatus` (`RUNNING`/`EXITED`/`TERMINATED`), `costPerHr`, `gpu`, `image`, `ports`, `publicIp`, `portMappings`, `env`, `volumeInGb`, `containerDiskInGb`, `machine`, `lastStatusChange`, `interruptible`, `locked`.
+Response is **wrapped** in v2 (not a bare array): `{"pods": [...]}`. Each pod has: `id`, `name`, `status` (`PROVISIONING`/`STARTING`/`RUNNING`/`EXITED`/`ERROR`/`TERMINATED`), `actions` (valid transitions for current status), `cost` (USD/hr, 0 when stopped), `gpu`/`cpu`, `image`, `disk`, `ports`, `env`, `mounts`, `cloud`, `dataCenterId`, `cudaVersion`, `ssh`, `runtime`, `createdAt`, `startedAt`.
+
+Cluster member pods are excluded by default — pass `?includeClusterPods=true` to include them.
 
 ### Get single pod
 
 ```
-GET https://rest.runpod.io/v1/pods/{podId}
+GET https://api.runpod.io/v2/pods/{id}
 ```
 
-### Runtime metrics (GraphQL only)
+### Runtime metrics
 
-REST doesn't return live GPU utilization or container metrics. Use GraphQL:
+v2 pod responses include a `runtime` object when RUNNING (`uptime`, mapped `ports`). For per-GPU utilization percentages, use GraphQL:
 
 ```graphql
 query {
@@ -214,37 +241,30 @@ query {
 
 ## 4. Pod Lifecycle
 
-### Stop (releases GPU, preserves volume)
+v2 **consolidates** start/stop/restart/terminate into one endpoint. Send the action in the request body:
 
 ```
-POST https://rest.runpod.io/v1/pods/{podId}/stop
+POST https://api.runpod.io/v2/pods/{id}/action
+Content-Type: application/json
+Authorization: Bearer <API_KEY>
 ```
 
-### Start / Resume
-
-```
-POST https://rest.runpod.io/v1/pods/{podId}/start
+```json
+{ "action": "stop" }
 ```
 
-### Restart (soft restart, keeps GPU)
+| Action | Effect |
+|--------|--------|
+| `start` | Resume — may fail if GPU was reclaimed (see Zero GPU gotcha) |
+| `stop` | Release GPU, preserve storage, keep machine assignment |
+| `restart` | Soft restart, keeps GPU |
+| `terminate` | **Permanent deletion** — also available via `DELETE /v2/pods/{id}` |
 
-```
-POST https://rest.runpod.io/v1/pods/{podId}/restart
-```
-
-### Reset (wipes container disk, keeps volume)
-
-```
-POST https://rest.runpod.io/v1/pods/{podId}/reset
-```
-
-### Terminate (permanent deletion)
-
-```
-DELETE https://rest.runpod.io/v1/pods/{podId}
-```
-
+> v1's `reset` operation **has no v2 equivalent** — the action enum is limited to `start`, `stop`, `restart`, `terminate`. Container disk is ephemeral; to wipe it, terminate and recreate.
+>
 > **TERMINATE IS IRREVERSIBLE.** All data not on a network volume is permanently destroyed.
+>
+> Check a pod's `actions` array to see which transitions are valid in its current state before sending.
 
 ### Resume spot instance (GraphQL only)
 
@@ -266,20 +286,22 @@ mutation {
 ## 5. Update a Pod
 
 ```
-PATCH https://rest.runpod.io/v1/pods/{podId}
+PATCH https://api.runpod.io/v2/pods/{id}
 Content-Type: application/json
 ```
 
 ```json
 {
+  "name": "renamed-pod",
   "env": {"NEW_VAR": "value"},
   "ports": ["8888/http", "22/tcp", "5000/http"],
-  "volumeInGb": 200,
-  "imageName": "runpod/pytorch:2.8.0-py3.11-cuda12.6-devel-ubuntu22.04"
+  "image": "runpod/pytorch:2.8.0-py3.11-cuda12.6-devel-ubuntu22.04"
 }
 ```
 
-Updatable fields: `containerDiskInGb`, `containerRegistryAuthId`, `dockerEntrypoint`, `dockerStartCmd`, `env`, `globalNetworking`, `imageName`, `locked`, `name`, `ports`, `volumeInGb`, `volumeMountPath`.
+Updatable fields: `name`, `image`, `args`, `disk`, `ports`, `env`, `registry`, `locked`, `globalNetworking`, `mounts`, `templateId`.
+
+**PATCH mounts semantics:** omitting `mounts` or sending `{}` leaves the mount unchanged; `network: []` is rejected (clearing mounts unsupported); mount kind is fixed at create (can't swap persistent↔network, can't add a mount to a mountless pod); `volumeId` is immutable; partial mounts rejected (full `{size,path}` or `{volumeId,path}` required). `templateId` applies template settings one-time (mounts not applied, `env` merges per key with body winning).
 
 > **Updates may trigger a pod reset.** Warn user that running processes will be interrupted.
 
@@ -292,52 +314,41 @@ Network volumes are persistent storage **independent of any pod**. They survive 
 ### Create
 
 ```
-POST https://rest.runpod.io/v1/networkvolumes
+POST https://api.runpod.io/v2/network-volumes
 ```
 
 ```json
 {
   "name": "training-data",
   "size": 100,
-  "dataCenterId": "US-TX-3"
+  "dataCenter": "US-TX-3",
+  "type": "HIGH_PERFORMANCE"
 }
 ```
 
-### List
+v1's `dataCenterId` is now `dataCenter`. Optional `type`: `STANDARD` (default tier) or `HIGH_PERFORMANCE` — **immutable after creation**.
+
+### List / Get / Update / Delete
 
 ```
-GET https://rest.runpod.io/v1/networkvolumes
-```
-
-### Get
-
-```
-GET https://rest.runpod.io/v1/networkvolumes/{networkVolumeId}
-```
-
-### Update
-
-```
-PATCH https://rest.runpod.io/v1/networkvolumes/{networkVolumeId}
-```
-
-### Delete
-
-```
-DELETE https://rest.runpod.io/v1/networkvolumes/{networkVolumeId}
+GET    https://api.runpod.io/v2/network-volumes          # {"networkVolumes": [...]}
+GET    https://api.runpod.io/v2/network-volumes/{id}
+PATCH  https://api.runpod.io/v2/network-volumes/{id}
+DELETE https://api.runpod.io/v2/network-volumes/{id}
 ```
 
 ### Attach to pod at creation
 
-Set `networkVolumeId` in the pod create call. This **replaces** the local volume — the network volume mounts at `volumeMountPath` (default `/workspace`).
+Use `mounts.network` in the pod create call — this **replaces** the persistent mount:
 
 ```json
 {
   "name": "my-pod",
-  "imageName": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-  "gpuTypeIds": ["NVIDIA L40S"],
-  "networkVolumeId": "vol_abc123",
-  "volumeMountPath": "/workspace"
+  "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+  "gpu": { "id": "NVIDIA L40S", "count": 1 },
+  "mounts": {
+    "network": [{ "volumeId": "vol_abc123", "path": "/workspace" }]
+  }
 }
 ```
 
@@ -356,45 +367,58 @@ Set `networkVolumeId` in the pod create call. This **replaces** the local volume
 ### List
 
 ```
-GET https://rest.runpod.io/v1/templates
+GET https://api.runpod.io/v2/templates        # {"templates": [...]}
 ```
 
 ### Create
 
 ```
-POST https://rest.runpod.io/v1/templates
+POST https://api.runpod.io/v2/templates
 ```
 
 ```json
 {
   "name": "my-training-template",
-  "imageName": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
-  "containerDiskInGb": 50,
-  "volumeInGb": 100,
-  "volumeMountPath": "/workspace",
+  "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+  "category": "NVIDIA",
+  "disk": 50,
   "ports": ["8888/http", "22/tcp"],
   "env": {"JUPYTER_PASSWORD": "default"},
-  "dockerStartCmd": []
+  "mounts": {
+    "persistent": { "size": 100, "path": "/workspace" }
+  },
+  "serverless": false,
+  "public": false
 }
 ```
 
-### Update
+v1 → v2 renames: `imageName`→`image`, `containerDiskInGb`→`disk`, `isPublic`→`public`, `containerRegistryAuthId`→`registry`, volume fields → `mounts`. `category`: `NVIDIA` (default), `AMD`, `CPU`. `startSsh`/`startJupyter` default `true` for templates (matching the console). `allowedCudaVersions` constrains host CUDA.
+
+### Update / Delete
 
 ```
-PATCH https://rest.runpod.io/v1/templates/{templateId}
+PATCH  https://api.runpod.io/v2/templates/{id}
+DELETE https://api.runpod.io/v2/templates/{id}
 ```
 
-### Delete
-
-```
-DELETE https://rest.runpod.io/v1/templates/{templateId}
-```
-
-> Template must not be in use by any pod or serverless endpoint.
+> Template must not be in use by any pod or serverless endpoint. Templates support only a persistent mount — `network` is rejected (422).
 
 ---
 
 ## 8. Connecting to a Pod
+
+v2 pod responses include an `ssh` block with ready-to-use commands:
+
+```json
+"ssh": {
+  "proxy":  { "host": "ssh.runpod.io", "port": 22, "username": "7h9k2m4n6p-64411eb2", "command": "ssh 7h9k2m4n6p-64411eb2@ssh.runpod.io" },
+  "direct": { "host": "195.26.233.3", "port": 34446, "username": "root", "command": "ssh root@195.26.233.3 -p 34446" }
+}
+```
+
+- `ssh.proxy` always available once keys are registered (`PUT /v2/account/ssh-keys`).
+- `ssh.direct` requires a `22/tcp` port in `ports`.
+- SSH is provisioned via the `startSsh: true` create flag (or template `startSsh`).
 
 ### HTTP Proxy (easiest, has timeout)
 
@@ -408,7 +432,7 @@ Example: `https://abc123-8888.proxy.runpod.net` for Jupyter.
 
 ### TCP / Direct (no timeout)
 
-Check port mappings from pod response: `portMappings` object maps internal → public ports.
+Check the pod's `ssh.direct` block or `runtime.ports` for the mapped public port.
 
 ```
 ssh root@{publicIp} -p {mappedPort} -i ~/.ssh/id_ed25519
@@ -429,9 +453,11 @@ Request internal ports ≥ 70000 to get matching external ports. Access via env 
 ## 9. Billing
 
 ```
-GET https://rest.runpod.io/v1/billing/pods
-GET https://rest.runpod.io/v1/billing/endpoints
-GET https://rest.runpod.io/v1/billing/networkvolumes
+GET https://api.runpod.io/v2/billing                 # Aggregated history (new in v2)
+GET https://api.runpod.io/v2/billing/pods
+GET https://api.runpod.io/v2/billing/serverless      # Was /billing/endpoints in v1
+GET https://api.runpod.io/v2/billing/network-volumes
+GET https://api.runpod.io/v2/billing/endpoints       # NEW: Public Endpoint billing (not serverless!)
 ```
 
 ---
@@ -465,21 +491,21 @@ runpodctl receive <file> --podId <podId>   # Download file
 
 When you **stop** a pod, its GPU is released. If another user claims it before you restart, your pod cannot get a GPU. Your volume data remains stranded on that machine.
 
-**Mitigation:** Use network volumes for all important data. Network volumes are decoupled from machines and can attach to any pod in the same datacenter.
+**Mitigation:** Use network volumes for all important data. Network volumes are decoupled from machines and can attach to any pod in the same datacenter. Note: a stopped pod keeps its machine assignment and resumes onto the same host — the risk is the GPU being claimed in the meantime.
 
 ### Storage Model
 
 ```
-containerDiskInGb  →  EPHEMERAL. Wiped on every restart. For temp/build files.
-volumeInGb         →  LOCAL PERSISTENT. Survives restarts at /workspace. Tied to one machine.
-networkVolumeId    →  INDEPENDENT PERSISTENT. Survives pod termination. Portable across pods.
+disk               →  EPHEMERAL. Wiped on every restart. For temp/build files.
+mounts.persistent  →  LOCAL PERSISTENT. Survives restarts at /workspace. Tied to one machine.
+mounts.network     →  INDEPENDENT PERSISTENT. Survives pod termination. Portable across pods.
 ```
 
-Always save checkpoints, model weights, and datasets to `/workspace` (volume) at minimum. For multi-session work, use network volumes.
+Always save checkpoints, model weights, and datasets to the persistent mount at minimum. For multi-session work, use network volumes.
 
 ### Spot Instance Preemption
 
-`interruptible: true` pods can be terminated at any moment with zero warning. Always:
+`podRentInterruptable` (GraphQL) pods can be terminated at any moment with zero warning. Always:
 - Checkpoint every N steps to the volume or network volume
 - Use a training framework with automatic resume (e.g. PyTorch Lightning, HF Accelerate)
 - Set `bidPerGpu` competitively — too low and you get preempted faster
@@ -492,7 +518,7 @@ Always save checkpoints, model weights, and datasets to `/workspace` (volume) at
 | Price | Higher | 20–40% cheaper |
 | Reliability | Higher uptime | Variable |
 | Data | RunPod infrastructure | Third-party hardware |
-| Public IP | Always available | Optional (`supportPublicIp`) |
+| Public IP | Always available | Optional |
 
 ### Port Timeout
 
@@ -500,11 +526,24 @@ HTTP proxy (`proxy.runpod.net`): **100-second Cloudflare timeout**. Use TCP port
 
 ### Rate Limits
 
-No published rate limits, but rapid-fire pod creation may be throttled. Add 1–2 second delays between batch operations.
+v2 returns `429` with a `Retry-After` header (integer seconds). Respect it — retry after the header rather than hammering. Rapid-fire pod creation may be throttled; add 1–2 second delays between batch operations.
 
 ---
 
 ## Error Handling Patterns
+
+v2 errors follow **RFC 9457 problem format**:
+
+```json
+{
+  "title": "Not Found",
+  "status": 404,
+  "detail": "The requested Pod does not exist.",
+  "errors": ["optional validation strings"]
+}
+```
+
+Key codes: `400` bad request / placement failure, `401` missing/invalid bearer token, `403` valid key lacks access to the resource, `404` resource not found, `422` request validation failed (read `errors` array), `429` rate limited (honor `Retry-After`).
 
 ### GPU Out of Stock
 
@@ -513,16 +552,16 @@ Response: 400 — insufficient availability
 ```
 
 Retry strategy:
-1. Try next GPU in fallback chain
-2. Try `cloudType: "ALL"` (adds Community Cloud)
-3. Try different `dataCenterIds`
-4. If using REST, set `gpuTypePriority: "availability"` with multiple `gpuTypeIds`
+1. Query `GET /v2/catalog/gpus?include=AVAILABILITY&product=POD` for current stock
+2. Try next GPU in fallback chain
+3. Try `cloud: "COMMUNITY"` (adds Community Cloud)
+4. Try different `dataCenterIds` (check `GET /v2/catalog/datacenters?include=GPU_AVAILABILITY`)
 5. Wait 30–60s and retry (availability changes fast)
 
 ### Pod Won't Resume After Stop
 
 GPU was claimed by another user (Zero GPU problem). Options:
-1. Wait and retry periodically
+1. Wait and retry `{"action": "start"}` periodically
 2. Terminate and create a new pod (data on local volume is lost)
 3. Start without GPU to retrieve data from volume, then create new pod
 
@@ -530,6 +569,6 @@ GPU was claimed by another user (Zero GPU problem). Options:
 
 Volume and pod must be in the same datacenter. Verify with:
 ```
-GET https://rest.runpod.io/v1/networkvolumes/{id}
+GET https://api.runpod.io/v2/network-volumes/{id}
 ```
-Check `dataCenterId` matches your pod's `dataCenterIds`.
+Check `dataCenter` matches your pod's `dataCenterIds`.
